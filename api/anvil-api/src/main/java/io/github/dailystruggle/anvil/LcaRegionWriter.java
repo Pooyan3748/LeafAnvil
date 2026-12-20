@@ -10,6 +10,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,6 +26,7 @@ import java.util.NavigableMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 
@@ -806,6 +808,20 @@ public final class LcaRegionWriter {
         private long diskChannelWriteCount = 0;
         private long diskChannelBytesWritten = 0;
         private volatile boolean dirty = false;
+
+        /**
+         * Terminal lifecycle flag set by {@link #close()} / {@link #closeWithoutForce()}. Once set, every
+         * persistence path either retries through the owning {@link LcaRegionFileStorage} (a valid archive
+         * instance for the same region) or fails with {@link ClosedChannelException}; it never silently
+         * drops a write (V-001).
+         */
+        private volatile boolean closed = false;
+
+        /** Owning storage that retains this archive in its LRU cache; {@code null} for standalone archives. */
+        private volatile LcaRegionFileStorage ownerStorage;
+
+        /** Number of in-flight storage-mediated operations holding a pin on this archive. */
+        private final AtomicInteger activeOperations = new AtomicInteger();
 
         private final Map<String, Integer> blockStateToId = new ConcurrentHashMap<>();
         private final List<String> idToBlockState = Collections.synchronizedList(new ArrayList<>());
@@ -1676,6 +1692,13 @@ public final class LcaRegionWriter {
                 int runtimeStateId,
                 java.util.function.IntFunction<String> runtimeIdToCanonicalState
         ) {
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.resolveRuntimeIdToDictId(runtimeStateId, runtimeIdToCanonicalState));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+            }
             java.util.Objects.requireNonNull(runtimeIdToCanonicalState, "runtimeIdToCanonicalState");
             if (runtimeStateId < 0) {
                 throw new IllegalArgumentException("runtimeStateId must be >= 0: " + runtimeStateId);
@@ -1709,6 +1732,110 @@ public final class LcaRegionWriter {
 
         public boolean isChannelOpen() {
             return channel != null && channel.isOpen();
+        }
+
+        /**
+         * Returns whether this archive has been terminally closed (its {@code FileChannel} released). A
+         * closed archive remains usable as an object only for cleanup/telemetry reads; write operations
+         * retry through {@link #ownerStorage()} or throw {@link ClosedChannelException}.
+         */
+        public boolean isClosed() {
+            return closed;
+        }
+
+        /**
+         * Binds the owning storage (called by {@link LcaRegionFileStorage} when it caches this archive), so
+         * a stale reference can safely retry through a valid archive instance for the same region.
+         */
+        void bindOwnerStorage(LcaRegionFileStorage storage) {
+            this.ownerStorage = storage;
+        }
+
+        LcaRegionFileStorage ownerStorage() {
+            return ownerStorage;
+        }
+
+        /**
+         * Attempts to enter an active operation on this archive. Returns {@code false} if the archive is
+         * already closed (the caller must then retry through the storage or fail explicitly).
+         */
+        boolean tryAcquireOperation() {
+            activeOperations.incrementAndGet();
+            if (closed) {
+                activeOperations.decrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        void releaseOperation() {
+            activeOperations.decrementAndGet();
+        }
+
+        int activeOperationCount() {
+            return activeOperations.get();
+        }
+
+        @FunctionalInterface
+        private interface LiveArchiveCall<T> {
+            T call(LcaLiveArchive live) throws IOException;
+        }
+
+        /** Per-thread bound on closed-archive -> live-archive redirection hops (prevents unbounded recursion under eviction churn). */
+        private static final ThreadLocal<int[]> REDIRECT_RETRY_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+        private static final int MAX_REDIRECT_RETRIES = 16;
+
+        /**
+         * V-001: redirects an operation on a closed archive to the live archive for the same region via the
+         * owning storage, with a bounded retry depth. Throws {@link ClosedChannelException} when no live
+         * archive can be reached (standalone archive or eviction churn exceeded the retry budget).
+         */
+        private <T> T delegateToLiveArchive(LiveArchiveCall<T> op) throws IOException {
+            int[] depth = REDIRECT_RETRY_DEPTH.get();
+            if (depth[0] >= MAX_REDIRECT_RETRIES) {
+                throw new IOException("LcaLiveArchive for region (" + regionX + "," + regionZ
+                        + ") was repeatedly evicted/closed while retrying");
+            }
+            LcaRegionFileStorage owner = this.ownerStorage;
+            if (owner == null) {
+                throw closedArchiveException(regionX, regionZ);
+            }
+            LcaLiveArchive live = null;
+            for (int attempt = 0; attempt < 64; attempt++) {
+                LcaLiveArchive candidate = owner.getOrOpenRegion(regionX, regionZ, true);
+                if (candidate != null && candidate != this && !candidate.closed) {
+                    live = candidate;
+                    break;
+                }
+                if (candidate == null && attempt >= 1) {
+                    break;
+                }
+                if ((attempt & 7) == 7) {
+                    Thread.yield();
+                }
+            }
+            if (live == null) {
+                throw closedArchiveException(regionX, regionZ);
+            }
+            depth[0]++;
+            try {
+                return op.call(live);
+            } finally {
+                depth[0]--;
+            }
+        }
+
+        /**
+         * Throws the canonical failure for a write that cannot be redirected to a valid archive instance.
+         */
+        private static ClosedChannelException closedArchiveException(int regionX, int regionZ) {
+            return new ClosedChannelException() {
+                @Override
+                public String getMessage() {
+                    return "LcaLiveArchive for region (" + regionX + "," + regionZ
+                            + ") is closed and could not be redirected to a live archive instance";
+                }
+            };
         }
 
         private long diskChannelForceCount = 0;
@@ -1785,13 +1912,22 @@ public final class LcaRegionWriter {
          * Off-thread positional region channel writer (`REQ-RTP-S-005`, `@scheduler_dispatch`).
          */
         private void writeChannelRange(long fileOffset, byte[] src, int srcOffset, int length) throws IOException {
-            if (channel == null || !channel.isOpen() || length <= 0) {
+            if (length <= 0) {
                 return;
+            }
+            FileChannel ch = this.channel;
+            if (closed || (ch == null && backingFile != null) || (ch != null && !ch.isOpen())) {
+                // V-001: never silently drop a write. A closed archive is either retried through the
+                // owning storage by the caller (afterClosed* entry points) or surfaced as an IOException.
+                throw closedArchiveException(regionX, regionZ);
+            }
+            if (ch == null) {
+                return; // in-memory archive (no backing file): slab/pointer state lives in `buffer`
             }
             ByteBuffer bb = ByteBuffer.wrap(src, srcOffset, length);
             long pos = fileOffset;
             while (bb.hasRemaining()) {
-                int written = channel.write(bb, pos);
+                int written = ch.write(bb, pos);
                 if (written <= 0) {
                     throw new IOException("FileChannel positional write made no progress at offset " + pos);
                 }
@@ -1815,9 +1951,16 @@ public final class LcaRegionWriter {
         /**
          * Off-thread pointer, `SEC-DED` syndrome, and dirty dictionary segment sync (`REQ-RTP-S-005`, `@scheduler_dispatch`).
          */
-        private synchronized void persistPointerAndSecDed(int chunkIdx) {
-            if (channel == null || !channel.isOpen()) {
-                return;
+        private synchronized void persistPointerAndSecDed(int chunkIdx) throws IOException {
+            if (closed) {
+                throw closedArchiveException(regionX, regionZ);
+            }
+            FileChannel ch = this.channel;
+            if (ch == null || !ch.isOpen()) {
+                if (backingFile != null) {
+                    throw closedArchiveException(regionX, regionZ);
+                }
+                return; // in-memory archive: pointer table lives in `buffer`
             }
             writeFooterCanary();
             boolean dictMod = this.dictModifiedSinceSync;
@@ -2001,7 +2144,7 @@ public final class LcaRegionWriter {
                             this.dirty = true;
                             try {
                                 persistPointerAndSecDed(chunkIdx);
-                            } catch (RuntimeException e) {
+                            } catch (IOException | RuntimeException e) {
                                 this.selfHealingDiagnostics.add("Deferred persisting healed pointer for chunkIdx="
                                         + chunkIdx + ": " + e.getMessage());
                             }
@@ -2446,6 +2589,11 @@ public final class LcaRegionWriter {
                 java.util.function.IntFunction<byte[]> updatedSectionBlockLight,
                 byte[] updatedResidualNbtOrNull
         ) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.spliceAndCommitChunkFrameCoW(
+                        rx, rz, coldChunkFrame, dirtySectionMask, dirtySectionVoxels,
+                        updatedSectionSkyLight, updatedSectionBlockLight, updatedResidualNbtOrNull));
+            }
             java.util.Objects.requireNonNull(coldChunkFrame, "coldChunkFrame");
             int chunkIdx = (rx & 31) | ((rz & 31) << 5);
             int sectionDirEnd = 24 + (sectionCount << 1);
@@ -2870,6 +3018,9 @@ public final class LcaRegionWriter {
          */
         @SuppressWarnings("java:S1130")
         public DataInputStream getChunkDataInputStream(int rx, int rz) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.getChunkDataInputStream(rx, rz));
+            }
             if (!hasChunk(rx, rz)) {
                 return null;
             }
@@ -2886,6 +3037,13 @@ public final class LcaRegionWriter {
         public DataOutputStream getChunkDataOutputStream(int rx, int rz) {
             if ((rx | rz | (31 - rx) | (31 - rz)) < 0) {
                 throw new IllegalArgumentException("Region-local coordinates out of range: (" + rx + "," + rz + ")");
+            }
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.getChunkDataOutputStream(rx, rz));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
             }
             OutputStream commitOut = new OutputStream() {
                 private byte[] buf = new byte[65536];
@@ -2967,6 +3125,9 @@ public final class LcaRegionWriter {
         public synchronized int saveChunkNbtBuffer(
                 int rx, int rz, ByteBuffer uncompressedNbt
         ) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.saveChunkNbtBuffer(rx, rz, uncompressedNbt));
+            }
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
             int patternBookmark = syncedPatternBytes;
@@ -2990,7 +3151,10 @@ public final class LcaRegionWriter {
         /**
          * Clears the chunk pointer for `(rx, rz)` and returns its slabs to the CoW grace ring.
          */
-        public synchronized boolean removeChunk(int rx, int rz) {
+        public synchronized boolean removeChunk(int rx, int rz) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.removeChunk(rx, rz));
+            }
             int chunkIdx = (rx & 31) | ((rz & 31) << 5);
             int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
             long oldPtr = LcaRegionReader.getVolatileLongBE(buffer, ptrByteOffset);
@@ -3030,6 +3194,9 @@ public final class LcaRegionWriter {
          * (`0.0 .. 1.0`). Returns `true` if compaction was performed.
          */
         public synchronized boolean compactIfFragmented(double maxFreeRatio) throws IOException {
+            if (closed) {
+                return false; // already closed + flushed by the eviction/close path
+            }
             if (fragmentationRatio() < maxFreeRatio) {
                 return false;
             }
@@ -3042,6 +3209,9 @@ public final class LcaRegionWriter {
          * eliminating free-list holes and truncating the backing file to the compacted EOF.
          */
         public synchronized void compact() throws IOException {
+            if (closed) {
+                throw closedArchiveException(regionX, regionZ);
+            }
             dirty = true;
             // Reclaim all grace-ring and unpinned deferred slabs first
             Arrays.fill(graceSlabStarts, 0);
@@ -3203,6 +3373,9 @@ public final class LcaRegionWriter {
          * `channel.force(false)` barrier when `-Dleafanvil.fsync=true` is enabled).
          */
         public synchronized void flush() throws IOException {
+            if (closed) {
+                return; // close() already flushed (and forced) this archive; nothing left to persist
+            }
             if (!dirty) {
                 return;
             }
@@ -3226,6 +3399,9 @@ public final class LcaRegionWriter {
          * OS page cache via positional `FileChannel#write`.
          */
         public synchronized void closeWithoutForce() throws IOException {
+            if (closed) {
+                return;
+            }
             try {
                 if (dirty) {
                     writeFooterCanary();
@@ -3235,6 +3411,7 @@ public final class LcaRegionWriter {
                     dirty = false;
                 }
             } finally {
+                closed = true;
                 unregisterOpenLiveArchive(backingFile, this);
                 if (channel != null) {
                     try {
@@ -3253,6 +3430,9 @@ public final class LcaRegionWriter {
          */
         @Override
         public synchronized void close() throws IOException {
+            if (closed) {
+                return;
+            }
             try {
                 boolean wasDirty = dirty;
                 if (wasDirty) {
@@ -3267,6 +3447,7 @@ public final class LcaRegionWriter {
                     lastForcedWriteCount = diskChannelWriteCount;
                 }
             } finally {
+                closed = true;
                 unregisterOpenLiveArchive(backingFile, this);
                 if (channel != null) {
                     try {
@@ -3285,6 +3466,9 @@ public final class LcaRegionWriter {
          */
         public synchronized void reserveCoWHeadroomSlabs(int headroomSlabs) {
             if (headroomSlabs <= 0) return;
+            if (closed) {
+                throw new UncheckedIOException(closedArchiveException(regionX, regionZ));
+            }
             dirty = true;
             int startSlab = activeEndSlab;
             int nextEndSlab = startSlab + headroomSlabs;
@@ -3297,6 +3481,13 @@ public final class LcaRegionWriter {
         }
 
         void saveChunkInitial(int rx, int rz, Map<String, Object> chunkRoot) throws IOException {
+            if (closed) {
+                delegateToLiveArchive(live -> {
+                    live.saveChunkInitial(rx, rz, chunkRoot);
+                    return Boolean.TRUE;
+                });
+                return;
+            }
             boolean prevDirty = this.dirty;
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
@@ -3348,7 +3539,10 @@ public final class LcaRegionWriter {
          * Rolls back a corrupted chunk pointer for `(rx, rz)` to its previous verified Copy-on-Write
          * (`CoW`) slab pointer if available (`anvil-api-ADR-003` Section 7.2).
          */
-        public synchronized boolean rollbackCorruptChunkToPriorCoW(int rx, int rz) {
+        public synchronized boolean rollbackCorruptChunkToPriorCoW(int rx, int rz) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.rollbackCorruptChunkToPriorCoW(rx, rz));
+            }
             int chunkIdx = (rx & 31) | ((rz & 31) << 5);
             long prevPtr = prevChunkPointers[chunkIdx];
             if ((prevPtr >>> 29) == 0 || ((prevPtr >>> 8) & 0xFFFFFL) == 0) {
@@ -3367,6 +3561,9 @@ public final class LcaRegionWriter {
          * rotation (`anvil-api-ADR-003` Section 2.3, `REQ-RTP-S-005`, `@scheduler_dispatch`).
          */
         public synchronized int saveChunkCoW(int rx, int rz, Map<String, Object> chunkRoot) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.saveChunkCoW(rx, rz, chunkRoot));
+            }
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
             int patternBookmark = syncedPatternBytes;
@@ -3404,6 +3601,9 @@ public final class LcaRegionWriter {
          * `Mode B` word-0 `SEC-DED` syndrome) to match `(rx, rz)`.
          */
         public synchronized int commitPreEncodedChunkCoW(int rx, int rz, byte[] payload) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.commitPreEncodedChunkCoW(rx, rz, payload));
+            }
             if (payload == null || payload.length < 24) {
                 return 0;
             }
@@ -3530,6 +3730,9 @@ public final class LcaRegionWriter {
                 List<String> appendedStates,
                 List<LcaSectionCodec.SectionPatch> sectionPatches
         ) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.applyChunkPatchCoW(rx, rz, appendedStates, sectionPatches));
+            }
             byte[] frame = readUncompressedChunkFrame(rx, rz);
             if (frame == null) {
                 throw new IOException("Cannot patch ungenerated chunk (" + rx + "," + rz + ")");
@@ -3597,6 +3800,10 @@ public final class LcaRegionWriter {
                 boolean placeAfterResidualTail,
                 boolean usePatchTailReplacementOffset
         ) throws IOException {
+            if (closed) {
+                return delegateToLiveArchive(live -> live.spliceOutOfOrderSectionCoW(
+                        rx, rz, sectionY, replacementSectionNbt, placeAfterResidualTail, usePatchTailReplacementOffset));
+            }
             int secIdx = sectionY - minSectionY;
             if (secIdx < 0 || secIdx >= sectionCount) {
                 throw new IllegalArgumentException("sectionY out of range: " + sectionY);
@@ -4604,6 +4811,13 @@ public final class LcaRegionWriter {
          * Registers a `BlockState` in the dynamically shape-able region dictionary (`Section 3.1`).
          */
         public int registerOrGetBlockStateId(String canonicalState) {
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.registerOrGetBlockStateId(canonicalState));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+            }
             Integer existing = blockStateToId.get(canonicalState);
             if (existing != null) {
                 return existing;
@@ -4612,6 +4826,13 @@ public final class LcaRegionWriter {
         }
 
         private synchronized int registerNewBlockStateId(String canonicalState) {
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.registerOrGetBlockStateId(canonicalState));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+            }
             Integer existing = blockStateToId.get(canonicalState);
             if (existing != null) {
                 return existing;
@@ -4641,6 +4862,13 @@ public final class LcaRegionWriter {
         }
 
         public int registerOrGetBiomeId(String biomeId) {
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.registerOrGetBiomeId(biomeId));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+            }
             Integer existing = biomeToId.get(biomeId);
             if (existing != null) {
                 return existing;
@@ -4649,6 +4877,13 @@ public final class LcaRegionWriter {
         }
 
         private synchronized int registerNewBiomeId(String biomeId) {
+            if (closed) {
+                try {
+                    return delegateToLiveArchive(live -> live.registerOrGetBiomeId(biomeId));
+                } catch (IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+            }
             Integer existing = biomeToId.get(biomeId);
             if (existing != null) {
                 return existing;

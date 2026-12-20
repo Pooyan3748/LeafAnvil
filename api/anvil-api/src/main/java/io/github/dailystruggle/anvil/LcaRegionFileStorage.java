@@ -305,6 +305,46 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         return cached;
     }
 
+    /**
+     * V-001: obtains the region archive and pins it against LRU eviction/close for the duration of a
+     * storage-mediated operation. If the archive was closed between lookup and pin, retries with the
+     * fresh archive instance returned by {@link #getOrOpenRegion(int, int, boolean)}.
+     *
+     * @return pinned archive, or {@code null} when {@code createIfAbsent == false} and the region is absent
+     */
+    private LcaRegionWriter.LcaLiveArchive acquirePinnedArchive(int regionX, int regionZ, boolean createIfAbsent)
+            throws IOException {
+        int attempts = 0;
+        while (attempts < 256) {
+            attempts++;
+            LcaRegionWriter.LcaLiveArchive archive = regionCache.get(packRegionKey(regionX, regionZ));
+            if (archive != null) {
+                recentRegionKeys.add(packRegionKey(regionX, regionZ));
+                if (archive.tryAcquireOperation()) {
+                    return archive;
+                }
+            }
+            archive = getOrOpenRegion(regionX, regionZ, createIfAbsent);
+            if (archive == null) {
+                return null;
+            }
+            if (archive.tryAcquireOperation()) {
+                return archive;
+            }
+            if ((attempts & 7) == 0) {
+                Thread.yield();
+            }
+        }
+        throw new IOException("Region archive (" + regionX + "," + regionZ
+                + ") was repeatedly evicted/closed while being acquired");
+    }
+
+    private static void releasePinnedArchive(LcaRegionWriter.LcaLiveArchive archive) {
+        if (archive != null) {
+            archive.releaseOperation();
+        }
+    }
+
     private FileChannel getOrOpenReadChannel(int regionX, int regionZ, Path lcaFile) throws IOException {
         long key = packRegionKey(regionX, regionZ);
         FileChannel cached = readChannelCache.get(key);
@@ -565,8 +605,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             int runtimeStateId,
             java.util.function.IntFunction<String> runtimeIdToCanonicalState
     ) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.resolveRuntimeIdToDictId(runtimeStateId, runtimeIdToCanonicalState);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.resolveRuntimeIdToDictId(runtimeStateId, runtimeIdToCanonicalState);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -574,8 +618,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * (`REQ-RTP-S-005`, `@scheduler_dispatch`).
      */
     public int registerBlockStateInRegion(int regionX, int regionZ, String canonicalBlockState) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.registerOrGetBlockStateId(canonicalBlockState);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.registerOrGetBlockStateId(canonicalBlockState);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -583,8 +631,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * (`REQ-RTP-S-005`, `@scheduler_dispatch`).
      */
     public int registerBiomeInRegion(int regionX, int regionZ, String canonicalBiome) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.registerOrGetBiomeId(canonicalBiome);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.registerOrGetBiomeId(canonicalBiome);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -642,17 +694,21 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     ) throws IOException {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.spliceAndCommitChunkFrameCoW(
-                chunkX & 31,
-                chunkZ & 31,
-                coldChunkFrame,
-                dirtySectionMask,
-                dirtySectionVoxels,
-                updatedSectionSkyLight,
-                updatedSectionBlockLight,
-                updatedResidualNbtOrNull
-        );
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.spliceAndCommitChunkFrameCoW(
+                    chunkX & 31,
+                    chunkZ & 31,
+                    coldChunkFrame,
+                    dirtySectionMask,
+                    dirtySectionVoxels,
+                    updatedSectionSkyLight,
+                    updatedSectionBlockLight,
+                    updatedResidualNbtOrNull
+            );
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -704,8 +760,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.saveChunkCoW(chunkX & 31, chunkZ & 31, chunkRoot);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.saveChunkCoW(chunkX & 31, chunkZ & 31, chunkRoot);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -721,8 +781,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.saveChunkNbtBytes(chunkX & 31, chunkZ & 31, uncompressedNbtBytes);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.saveChunkNbtBytes(chunkX & 31, chunkZ & 31, uncompressedNbtBytes);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -740,8 +804,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.saveChunkNbtBuffer(chunkX & 31, chunkZ & 31, uncompressedNbt);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.saveChunkNbtBuffer(chunkX & 31, chunkZ & 31, uncompressedNbt);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -769,8 +837,38 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (uncompressedNbtBytes == null || length <= 0) {
             return new byte[0];
         }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return LcaStreamingNbtEncoder.encodeChunkSlab(archive, regionX, regionZ, uncompressedNbtBytes, offset, length);
+        return encodeChunkNbtForRegionSlabPinned(
+                regionX, regionZ, archive -> LcaStreamingNbtEncoder.encodeChunkSlab(
+                        archive, regionX, regionZ, uncompressedNbtBytes, offset, length));
+    }
+
+    private byte[] encodeChunkNbtForRegionSlabPinned(
+            int regionX, int regionZ, EncodeSlabFn encodeFn
+    ) throws IOException {
+        for (int attempt = 0; attempt < 16; attempt++) {
+            LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+            try {
+                return encodeFn.encode(archive);
+            } catch (java.io.UncheckedIOException uio) {
+                Throwable cause = uio.getCause();
+                if (cause instanceof java.nio.channels.ClosedChannelException && attempt < 15) {
+                    continue; // archive closed mid-encode (explicit close race): retry on the live archive
+                }
+                if (cause instanceof IOException ioe) {
+                    throw ioe;
+                }
+                throw new IOException(uio);
+            } finally {
+                releasePinnedArchive(archive);
+            }
+        }
+        throw new IOException("Region archive (" + regionX + "," + regionZ
+                + ") was repeatedly evicted/closed during chunk encode");
+    }
+
+    @FunctionalInterface
+    private interface EncodeSlabFn {
+        byte[] encode(LcaRegionWriter.LcaLiveArchive archive) throws IOException;
     }
 
     /**
@@ -784,8 +882,9 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (uncompressedNbt == null || !uncompressedNbt.hasRemaining()) {
             return new byte[0];
         }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return LcaStreamingNbtEncoder.encodeChunkSlab(archive, regionX, regionZ, uncompressedNbt);
+        return encodeChunkNbtForRegionSlabPinned(
+                regionX, regionZ, archive -> LcaStreamingNbtEncoder.encodeChunkSlab(
+                        archive, regionX, regionZ, uncompressedNbt));
     }
 
     /**
@@ -801,8 +900,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.commitPreEncodedChunkCoW(chunkX & 31, chunkZ & 31, preEncodedSlabBytes);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, true);
+        try {
+            return archive.commitPreEncodedChunkCoW(chunkX & 31, chunkZ & 31, preEncodedSlabBytes);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -834,11 +937,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     public boolean removeChunk(int chunkX, int chunkZ) throws IOException {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
+        LcaRegionWriter.LcaLiveArchive archive = acquirePinnedArchive(regionX, regionZ, false);
         if (archive == null) {
             return false;
         }
-        return archive.removeChunk(chunkX & 31, chunkZ & 31);
+        try {
+            return archive.removeChunk(chunkX & 31, chunkZ & 31);
+        } finally {
+            releasePinnedArchive(archive);
+        }
     }
 
     /**
@@ -854,8 +961,14 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         while (true) {
             LcaRegionWriter.LcaLiveArchive cached = regionCache.get(key);
             if (cached != null) {
-                recentRegionKeys.add(key);
-                return cached;
+                if (cached.isClosed()) {
+                    // V-001: a closed archive may still be visible in the cache during the eviction
+                    // remove() window; never hand it out as a live instance.
+                    regionCache.remove(key, cached);
+                } else {
+                    recentRegionKeys.add(key);
+                    return cached;
+                }
             }
 
             CompletableFuture<LcaRegionWriter.LcaLiveArchive> inflight = new CompletableFuture<>();
@@ -864,6 +977,9 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 try {
                     LcaRegionWriter.LcaLiveArchive joined = existingFuture.join();
                     if (joined != null) {
+                        if (joined.isClosed()) {
+                            continue;
+                        }
                         recentRegionKeys.add(key);
                         return joined;
                     }
@@ -882,10 +998,14 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             try {
                 LcaRegionWriter.LcaLiveArchive recheck = regionCache.get(key);
                 if (recheck != null) {
-                    recentRegionKeys.add(key);
-                    openingRegions.remove(key, inflight);
-                    inflight.complete(recheck);
-                    return recheck;
+                    if (recheck.isClosed()) {
+                        regionCache.remove(key, recheck);
+                    } else {
+                        recentRegionKeys.add(key);
+                        openingRegions.remove(key, inflight);
+                        inflight.complete(recheck);
+                        return recheck;
+                    }
                 }
 
                 closeReadChannel(key);
@@ -916,6 +1036,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 knownMissingRegions.remove(key);
 
                 closed.set(false);
+                // V-001: bind the owning storage so a stale reference can safely retry through a live archive.
+                result.bindOwnerStorage(this);
                 regionCache.put(key, result);
                 regionEvictionQueue.offer(key);
                 int maxScans = (maxOpenWriteArchives << 1) + 8;
@@ -938,6 +1060,11 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     }
                     LcaRegionWriter.LcaLiveArchive evicted = regionCache.get(eldestKey);
                     if (evicted != null) {
+                        if (evicted.activeOperationCount() > 0) {
+                            // V-001: do not close an archive that a storage-mediated operation is using.
+                            regionEvictionQueue.offer(eldestKey);
+                            continue;
+                        }
                         try {
                             closeArchiveQuietlyWithCompaction(evicted);
                         } finally {
