@@ -149,10 +149,16 @@ public final class LcaRegionWriter {
             int storageKind,
             int formatVersion
     ) throws IOException {
-        int minSectionY = -4;
-        int maxSectionY = 19;
         int defaultDataVersion = 3953;
         boolean foundAny = false;
+        // A chunk root's `yPos` is its dimension's minimum block section (Overworld -4, Nether/End 0),
+        // which is what the `.lca` superblock `minSectionY` must carry. It is not always the lowest
+        // entry in `sections`: a chunk may serialize one extra light-only section below `yPos`, and
+        // the format stores that as the compact boundary section at `minSectionY - 1`.
+        int yPosSectionY = Integer.MAX_VALUE;
+        int lowestBlockSectionY = Integer.MAX_VALUE;
+        int lowestSectionY = Integer.MAX_VALUE;
+        int highestSectionY = Integer.MIN_VALUE;
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         LinkedHashMap<String, Object>[] roots = new LinkedHashMap[1024];
@@ -169,24 +175,43 @@ public final class LcaRegionWriter {
                     int dv = AnvilReader.getDataVersion(entry.root);
                     if (dv > 0) defaultDataVersion = dv;
                 }
+                if (entry.root.get("yPos") instanceof Number yPosNum) {
+                    yPosSectionY = Math.min(yPosSectionY, yPosNum.intValue());
+                }
                 Nbt.NbtList sections = AnvilReader.getSections(entry.root);
                 if (sections != null) {
                     for (Object rawSec : sections.items) {
-                        if (rawSec instanceof Map<?, ?> sec) {
-                            Object bs = sec.get("block_states");
-                            Object yObj = sec.get("Y");
-                            if (bs instanceof Map<?, ?> && yObj instanceof Number yNum) {
-                                int sy = yNum.intValue();
-                                if (sy < minSectionY) minSectionY = sy;
-                                if (sy > maxSectionY) maxSectionY = sy;
-                            }
+                        if (!(rawSec instanceof Map<?, ?> sec) || !(sec.get("Y") instanceof Number yNum)) continue;
+                        int sy = yNum.intValue();
+                        if (sy < lowestSectionY) lowestSectionY = sy;
+                        if (sy > highestSectionY) highestSectionY = sy;
+                        if (sec.get("block_states") instanceof Map<?, ?> && sy < lowestBlockSectionY) {
+                            lowestBlockSectionY = sy;
                         }
                     }
                 }
             }
         }
 
-        int sectionCount = Math.max(1, maxSectionY - minSectionY + 1);
+        int minSectionY;
+        int sectionCount;
+        if (highestSectionY != Integer.MIN_VALUE) {
+            // The origin is the source `yPos`; only a block-bearing section below it (which cannot be
+            // expressed as a light-only boundary) lowers the origin. Roots without `yPos` fall back to
+            // their lowest section.
+            int origin = yPosSectionY == Integer.MAX_VALUE ? lowestSectionY : yPosSectionY;
+            if (lowestBlockSectionY < origin) {
+                origin = lowestBlockSectionY;
+            }
+            minSectionY = origin;
+            // Span from the origin through the highest section. A light-only section below the origin
+            // widens this by one, which the encoder still stores as the boundary section so the chunk
+            // reads back with its original section list.
+            sectionCount = highestSectionY - origin + 1;
+        } else {
+            minSectionY = -4;
+            sectionCount = 24;
+        }
         LcaLiveArchive archive = createEmptyLiveArchiveWithVersion(
                 regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, lcd2Level,
                 storageKind, DEFAULT_ROOT_DICT_CAPACITY_BYTES, formatVersion);
